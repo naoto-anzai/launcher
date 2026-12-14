@@ -9,7 +9,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
-import { spaces, panes, exec, readTextFile, home, run, theme, props, closeOverlay, shared } from "herdr";
+import { spaces, panes, terminals, machines, exec, readTextFile, home, run, theme, props, closeOverlay, shared } from "herdr";
 
 // Mock only in a preview opened by Story (props().storybook); live panes get null. Contract: STORYBOOK.md §3.
 function storybook(mod = "launcher") {
@@ -19,7 +19,7 @@ function storybook(mod = "launcher") {
 
 // ---- Storybook mock data (used only in a Story preview). Rows: { dir, name, space? }, space = { id, status, branch, tabs: [{ name }] }; machine = a remote space's machine.
 // Same as the defaults in storybook.json (keep in sync).
-const DEFAULTS = { repos: "few", open: "some", sessions: "one", others: "local", dup: "none", query: "none" };
+const DEFAULTS = { repos: "few", open: "some", sessions: "one", others: "local", dup: "none", cands: "none", query: "none" };
 
 const MOCK_HOME = "/Users/mock";
 
@@ -79,7 +79,9 @@ function mockView(sb) {
   return { repos: [...rows, ...extras(sb.others ?? "local", sb.sessions ?? "one")], error: null };
 }
 
-const MOCK_QUERY = { none: "", match: "herdr", nomatch: "zzzz-no-match" };
+const MOCK_QUERY = { none: "", match: "herdr", nomatch: "zzzz-no-match", path: "/Users/mock/Documents/new-folder" };
+const MOCK_MACHINES = ["mock-wsl"];
+const MOCK_CANDS = ["Desktop", "Documents", "Downloads"];
 
 const lines = (t) => (t ?? "").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 const expand = (p, h) => (p === "~" ? h : p.startsWith("~/") ? h + p.slice(1) : p);
@@ -108,17 +110,54 @@ async function scan() {
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// A typed path ("/…" or "~…") without trailing "/", as typed; else null. "~" stays unexpanded
+// (it means a different folder on each machine).
+function rawPath(text) {
+  const t = text.trim();
+  if (!(t.startsWith("/") || t === "~" || t.startsWith("~/"))) return null;
+  return t.replace(/\/+$/, "") || (t.startsWith("/") ? null : "~");
+}
+// The same path with "~" expanded for this computer.
+const typedPath = (text, h) => { const r = rawPath(text); return r ? expand(r, h) : null; };
+
+// Where a typed path is offered: this computer (null) and every ready remote machine.
+function typedMachines(raw) {
+  if (!raw) return [];
+  return [null, ...machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name)];
+}
+const pathKey = (raw, m) => `${m ?? ""}|${raw}`;
+
+// Tab completion: the sub-folders of "$1" (this machine; "~/" is its home) whose names start with "$2".
+const LIST_DIRS = 'd="$1"; case "$d" in "~/"*) d="$HOME/${d#"~/"}";; esac; cd "$d" 2>/dev/null || exit 0; for e in "$2"*/; do [ -d "$e" ] && printf "%s\\n" "${e%/}"; done';
+
+// On a remote machine: print the folder's absolute path ("~" is that machine's home), or nothing.
+const REMOTE_RESOLVE = 'p="$1"; case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#"~/"}";; esac; [ -d "$p" ] && printf %s "$p"';
+
 // Stable per-row key (a space id, else the folder).
-const rowKey = (r) => r.space?.id ?? `d:${r.dir}`;
+const rowKey = (r) => r.space?.id ?? `d:${r.machine ?? ""}|${r.dir}`;
 
 // Folder rule shared with spaces-tree (same function, same rule):
-// 1. a space "is at" the live cwd of the first pane (tab by tab) that has one, else space.folder;
+// 1. a space "is at" the live folder (foreground cwd, else pane cwd) of the first pane (tab by tab) that has one, else space.folder;
 // 2. compare without trailing "/"; ignore case only for this computer (machine null), never for remotes;
 // 3. sessions never move a space: a session that cd'd elsewhere is still in its space's row.
+// A terminal's live folder: the foreground process's cwd (it follows a `cd`; the core's own cwd
+// stays where the terminal started), else the pane's cwd. Same source as spaces-tree. Only called
+// for live data (never while the mock is shown); terminals() is read at most every 300 ms.
+let fgAt = 0;
+let fgMap = new Map();
+function foreground(terminal) {
+  if (!terminal) return null;
+  if (Date.now() - fgAt > 300) {
+    fgAt = Date.now();
+    try { fgMap = new Map(terminals().map((t) => [t.address, t.foreground?.cwd || null])); } catch (_e) { fgMap = new Map(); }
+  }
+  return fgMap.get(terminal) ?? null;
+}
+const live = (p) => foreground(p.terminal) || p.cwd;
 function placeOf(s, ps) {
   for (const t of s.tabs) {
-    const p = ps.find((p) => p.tab === t.id && p.cwd);
-    if (p) return p.cwd;
+    const p = ps.find((p) => p.tab === t.id && live(p));
+    if (p) return live(p);
   }
   return s.folder || "";
 }
@@ -162,7 +201,7 @@ function plan(r, mode) {
   if (!space)
     return {
       label: `space.new ${r.name} (claude)`,
-      cmds: [["space.new", { name: r.name, folder: r.dir, tab: r.name, argv: ["claude"], machine: "" }]],
+      cmds: [["space.new", { name: r.name, folder: r.dir, tab: r.name, argv: ["claude"], machine: r.machine ?? "" }]],
     };
   if (mode === "go") return { label: `select ${r.name}`, cmds: [["space.select", { id: space.id }]] };
   const name = tabName(r);
@@ -179,10 +218,72 @@ export default class Launcher extends View {
     this.at = 0;
     this.scroll = VirtualListScrollHandle.new();
     this.input = InputState.new({ placeholder: "Open a project…" });
-    this.input.on("change", (_e, cx) => { this.filter = this.input.value(); this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
+    this.cands = []; // Tab completion candidates shown under the input
+    this.pathOk = {}; // machine|typed path -> absolute folder (string), false (no such folder); undefined while checking
+    this.input.on("change", (_e, cx) => this.textChanged(cx));
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());
     this.handle = cx.focus_handle();
+  }
+
+  // Is the typed path an existing folder on that machine? (null: here; cached per machine+path)
+  checkPath(raw, m, cx) {
+    const k = pathKey(raw, m);
+    if (!raw || k in this.pathOk || storybook()) return;
+    this.pathOk[k] = undefined;
+    cx.spawn(async (cx) => {
+      try {
+        if (m) {
+          const out = (await exec("sh", ["-c", REMOTE_RESOLVE, "_", raw], { on: m })).stdout.trim();
+          this.pathOk[k] = out || false;
+        } else {
+          const p = expand(raw, home());
+          this.pathOk[k] = (await exec("test", ["-d", p])).code === 0 ? p : false;
+        }
+      } catch (_e) { this.pathOk[k] = false; }
+      cx.notify();
+    });
+  }
+
+  // The input's text changed (typed, or set by Tab completion): refilter and check the typed path.
+  textChanged(cx) {
+    this.cands = [];
+    this.filter = this.input.value();
+    this.at = 0;
+    this.scroll.scroll_to_item(0);
+    const raw = rawPath(this.filter);
+    for (const m of typedMachines(raw)) this.checkPath(raw, m, cx);
+    cx.notify();
+  }
+
+  // Tab on a typed path: complete it from the real folders (this computer and every ready remote).
+  // One candidate: finish it and add "/". Several: extend to the common prefix and list them.
+  complete(cx) {
+    const t = this.input.value().trimStart();
+    if (storybook() || !(t.startsWith("/") || t.startsWith("~"))) return;
+    if (t === "~") return this.setText("~/", [], cx);
+    const i = t.lastIndexOf("/");
+    const dir = t.slice(0, i + 1), prefix = t.slice(i + 1);
+    cx.spawn(async (cx) => {
+      const found = await Promise.all(typedMachines(rawPath(t)).map((m) =>
+        exec("sh", ["-c", LIST_DIRS, "_", dir, prefix], m ? { on: m } : undefined).then((r) => r.stdout.split("\n").filter(Boolean), () => [])));
+      const names = [...new Set(found.flat())].sort();
+      if (!names.length) return this.setText(t, [], cx);
+      let lcp = names[0];
+      for (const n of names) while (!n.startsWith(lcp)) lcp = lcp.slice(0, -1);
+      const done = names.length === 1;
+      this.setText(dir + (lcp.length > prefix.length || done ? lcp : prefix) + (done ? "/" : ""), done ? [] : names, cx);
+    });
+  }
+
+  setText(text, cands, cx) {
+    if (text !== this.input.value()) {
+      this.input.set_value(text);
+      this.input.set_selected_range({ start: text.length, end: text.length });
+    }
+    this.textChanged(cx); // set_value may not fire "change"; run the same update ourselves
+    this.cands = cands; // after textChanged, which clears them
+    cx.notify();
   }
 
   // Live scan starts the first time we render without the mock (mock never runs exec).
@@ -199,7 +300,10 @@ export default class Launcher extends View {
   view() {
     const sb = storybook();
     const repos = sb ? mockView(sb).repos : this.repos;
-    const f = (sb ? MOCK_QUERY[sb.query ?? "none"] ?? "" : this.filter).toLowerCase();
+    const h = sb ? MOCK_HOME : home();
+    const text = sb ? MOCK_QUERY[sb.query ?? "none"] ?? "" : this.filter;
+    const typed = typedPath(text, h);
+    const f = (typed ?? text.trim()).toLowerCase();
     let list = repos ?? [];
     if (!sb) {
       // Every open space gets a row. Spaces at the same place share one row (count badge).
@@ -216,13 +320,30 @@ export default class Launcher extends View {
     list = list.filter((r) => !f || `${r.dir} ${r.name} ${r.machine ?? ""}`.toLowerCase().includes(f));
     // Open spaces first.
     const rows = [...list].sort((a, b) => Boolean(b.space) - Boolean(a.space));
+    // A typed folder that is in no row yet: offer a new space there (first rows), one per machine where it exists.
+    const raw = rawPath(text);
+    if (raw) {
+      const ms = sb ? [null, ...MOCK_MACHINES] : typedMachines(raw);
+      const offers = ms
+        .map((m) => {
+          const found = sb ? typed : this.pathOk[pathKey(raw, m)]; // string: absolute folder, false: none, undefined: checking
+          const dir = typeof found === "string" ? found : raw;
+          return { dir, name: dir.split("/").pop() || "/", typed: true, machine: m, ok: sb ? true : found === undefined ? undefined : found !== false };
+        })
+        .filter((r) => !list.some((x) => (x.machine ?? null) === r.machine && r.ok && samePlace(x.dir, r.dir, r.machine)))
+        // the local row always answers (even "not a folder"); remote rows only while checking or when it exists
+        .filter((r) => !r.machine || r.ok !== false);
+      rows.unshift(...offers);
+    }
     return { loading: repos === null, error: sb ? mockView(sb).error : this.error, rows, mock: Boolean(sb) };
   }
 
   go(r, mode) {
     if (!r) return;
+    if (r.typed && r.ok === false) return; // typed path is not a folder
     const p = plan(r, mode);
     if (storybook()) { this.picked = p.label; return; } // mock: no side effects
+    if (r.typed && r.ok === undefined) return; // still checking the typed path
     closeOverlay(props().overlay);
     for (const [cmd, args] of p.cmds) run(cmd, args);
   }
@@ -231,6 +352,7 @@ export default class Launcher extends View {
     this.ensureScan(cx);
     const t = theme();
     const { loading, error, rows, mock } = this.view();
+    const cands = mock ? ((storybook()?.cands ?? "none") === "many" ? MOCK_CANDS : []) : this.cands;
     this.at = Math.max(0, Math.min(this.at, rows.length - 1));
     const h = mock ? MOCK_HOME : home();
     return v_flex().id("launcher").track_focus(this.handle).w_full().min_h(0).p(18).gap(10).bg(t.popover).text_size(13)
@@ -241,6 +363,7 @@ export default class Launcher extends View {
         else if (k === "up") this.at = (this.at + rows.length - 1) % Math.max(1, rows.length);
         else if (k === "pagedown") this.at = Math.min(rows.length - 1, this.at + 10);
         else if (k === "pageup") this.at = Math.max(0, this.at - 10);
+        else if (k === "tab") { this.complete(cx); cx.stop_propagation(); return; }
         else if (k === "enter") return this.go(rows[this.at], e.modifiers.control ? "add" : "go");
         else return;
         this.scroll.scroll_to_item(this.at); // keep the selected row on screen
@@ -251,6 +374,8 @@ export default class Launcher extends View {
         .child(div().text_size(11).text_color(t.dim).child("⏎ go to space · ⌃⏎ new claude session")))
       .child(h_flex().h(36).flex_none().px(10).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)))
+      .when(cands.length > 0, (el) => el.child(div().text_size(11).text_color(t.muted).truncate()
+        .child("⇥ " + cands.slice(0, 14).join("   ") + (cands.length > 14 ? `   … +${cands.length - 14}` : ""))))
       .when(mock, (el) => el.child(div().text_size(11).text_color(t.dim).child(`MOCK${this.picked ? " · picked: " + this.picked : ""}`)))
       .child(v_flex().relative().h(Math.max(60, Math.min(520, rows.length * 34 + 8))).min_h(0)
         .when(loading, (el) => el.child(div().p(10).text_color(t.dim).child("Scanning…")))
@@ -266,7 +391,7 @@ export default class Launcher extends View {
                 .when(Boolean(r.machine), (el) => el.child(div().text_size(10).px(5).rounded(4).bg(t.raised).text_color(t.muted).child(r.machine)))
                 .when(Boolean(r.space?.branch), (el) => el.child(div().text_size(11).text_color(t.accent).child(r.space.branch)))
                 .child(div().flex_1())
-                .child(div().truncate().text_size(11).text_color(t.dim).child(r.space ? openLabel(r) : tilde(r.dir, h)));
+                .child(div().truncate().text_size(11).text_color(r.typed && r.ok === false ? t.blocked : t.dim).child(r.typed ? (r.ok === false ? "not a folder" : r.ok ? "new space here" : "checking…") : r.space ? openLabel(r) : tilde(r.dir, h)));
             }))
             .size_full().track_scroll(this.scroll)
             .on_item_click((key) => this.go(rows.find((r) => rowKey(r) === key), "go")))

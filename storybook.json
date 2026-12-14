@@ -116,9 +116,26 @@
       "default": "none"
     },
     {
+      "key": "cands",
+      "label": "Tab 補完の候補",
+      "about": "入力したパスの途中で Tab を押した後、入力欄の下に出る候補",
+      "kind": "radio",
+      "options": [
+        {
+          "value": "none",
+          "label": "なし"
+        },
+        {
+          "value": "many",
+          "label": "複数候補を表示"
+        }
+      ],
+      "default": "none"
+    },
+    {
       "key": "query",
       "label": "絞り込み入力",
-      "about": "入力欄に打った文字の代わり",
+      "about": "入力欄に打った文字の代わり。パスなら『新しい space を作る』行が、このコンピュータと各リモートの分、先頭に出る",
       "kind": "radio",
       "options": [
         {
@@ -132,6 +149,10 @@
         {
           "value": "nomatch",
           "label": "一致なし"
+        },
+        {
+          "value": "path",
+          "label": "フォルダのパス(/Users/mock/Documents/new-folder)"
         }
       ],
       "default": "none"
